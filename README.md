@@ -47,25 +47,25 @@ That's a learned index. Build a lightweight model of your data's distribution, u
 
 | Distribution | `std::lower_bound` 10K | JazzyIndex 10K | Speedup | `std::lower_bound` 1M | JazzyIndex 1M | Speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| Uniform | 90.6 ns | 20.0 ns | **4.5x** | 178.7 ns | 22.2 ns | **8.1x** |
-| Exponential | 86.7 ns | 19.8 ns | **4.4x** | 168.6 ns | 22.3 ns | **7.6x** |
-| Clustered | 90.5 ns | 45.5 ns | **2.0x** | 179.1 ns | 58.5 ns | **3.1x** |
-| Lognormal | 87.6 ns | 20.8 ns | **4.2x** | 170.8 ns | 23.0 ns | **7.4x** |
-| Zipf | 90.0 ns | 42.3 ns | **2.1x** | 177.5 ns | 46.6 ns | **3.8x** |
-| Mixed | 86.2 ns | 19.7 ns | **4.4x** | 168.7 ns | 22.3 ns | **7.6x** |
-| Quadratic | 90.5 ns | 40.9 ns | **2.2x** | 178.3 ns | 48.9 ns | **3.6x** |
-| ExtremePoly | 90.6 ns | 40.4 ns | **2.2x** | 178.3 ns | 50.8 ns | **3.5x** |
-| InversePoly | 90.4 ns | 44.7 ns | **2.0x** | 178.3 ns | 57.3 ns | **3.1x** |
+| Uniform | 94.9 ns | 15.8 ns | **6.0x** | 184.0 ns | 17.9 ns | **10.3x** |
+| Exponential | 89.4 ns | 16.4 ns | **5.5x** | 173.2 ns | 19.6 ns | **8.8x** |
+| Clustered | 94.7 ns | 40.1 ns | **2.4x** | 184.2 ns | 53.0 ns | **3.5x** |
+| Lognormal | 90.6 ns | 17.7 ns | **5.1x** | 175.4 ns | 20.2 ns | **8.7x** |
+| Zipf | 94.2 ns | 37.5 ns | **2.5x** | 182.5 ns | 41.8 ns | **4.4x** |
+| Mixed | 89.1 ns | 16.4 ns | **5.4x** | 172.9 ns | 19.1 ns | **9.1x** |
+| Quadratic | 94.6 ns | 36.2 ns | **2.6x** | 184.1 ns | 42.9 ns | **4.3x** |
+| ExtremePoly | 94.7 ns | 31.4 ns | **3.0x** | 184.3 ns | 44.5 ns | **4.1x** |
+| InversePoly | 94.6 ns | 39.7 ns | **2.4x** | 183.9 ns | 51.0 ns | **3.6x** |
 
 *Intel Core i7-13700 fixed at 3.0 GHz, GCC 14.4, `-O3`, pinned to one core. Unique `uint64_t` keys, 262,144 random queries with 90% hits, three passes of seven repetitions. A higher clock would give lower times.*
 
-Binary search is not the only alternative. On this machine at 1M keys, the best tested RadixSpline setting was 3-8% faster than JazzyIndex on five distributions, two were ties, and JazzyIndex won Quadratic and ExtremePoly. `std::unordered_set` was faster at plain membership tests on six of nine distributions at 1M, and all nine at 10K. See the [full x86 results](docs/BENCHMARKS.md#measured-x86-results-2027-01-01).
+Binary search is not the only alternative. On this machine at 1M keys, JazzyIndex took 4-38% less time per lookup than the best tested RadixSpline setting, on all nine distributions. With four lookups batched, RadixSpline was faster on five. `std::unordered_set` was faster at plain membership tests on six of nine distributions, at both sizes. See the [full x86 results](docs/BENCHMARKS.md#measured-x86-results-2027-01-01).
 
 The plots below sweep segment counts at 100 to 10,000 elements on the same machine (black X markers are `std::lower_bound`):
 
 ![JazzyIndex vs std::lower_bound Benchmark Results](docs/images/benchmarks/jazzy_benchmarks_medium.png)
 
-*Read these plots with care: they repeat one key, or cycle through 1,024 queries, so the CPU's branch predictor learns the answers. That flatters binary search most. The table above uses a longer query stream and is the better guide.*
+*Read these plots with care: they repeat one key, or cycle through 1,024 queries, so the CPU's branch predictor learns the answers. That makes both methods look faster than they are on varied queries. The table above uses a longer query stream and is the better guide.*
 
 **Uniform data:** contiguous unique integers, as in the plot, return an exact offset without a search. The table's uniform keys have gaps, so they use arithmetic segment selection and a checked prediction.
 
@@ -317,8 +317,8 @@ The template parameters are:
 
 `find_batch` accepts matching `std::array` inputs and outputs. It is intended for
 independent lookups; each result is either a matching element or `end()`. Measure it before
-use: it helped on most distributions on an Apple M2, but was 10-35% slower per query than `find`
-on eight of nine distributions at 1M keys on an Intel i7-13700.
+use. At 1M keys on an Intel i7-13700 it took 3-16% less time per query than `find` on five of
+nine distributions, but 6-33% more on Exponential, Lognormal, Mixed and Zipf.
 
 ### Data lifetime and thread safety
 
