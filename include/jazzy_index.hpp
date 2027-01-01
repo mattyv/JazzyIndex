@@ -122,6 +122,25 @@ void validate_input(const T* first, const T* last,
     }
 }
 
+// Round a finite prediction to the nearest index in [lowest, highest].
+// Plain comparisons because GCC on x86 calls libm for fmin, fmax and round unless
+// given -ffinite-math-only. They compile to selects, so a prediction landing on a
+// segment edge costs no key-dependent branch.
+[[nodiscard]]
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+inline std::size_t round_within(double prediction, std::size_t lowest, std::size_t highest) {
+    const double low = static_cast<double>(static_cast<std::int64_t>(lowest));
+    const double high = static_cast<double>(static_cast<std::int64_t>(highest));
+    double clamped = prediction > low ? prediction : low;
+    clamped = clamped < high ? clamped : high;
+    // Only a clamped, non-negative value is converted. Adding a half differs from
+    // std::round just below a half, but max_error is the ceiling of the unrounded
+    // error, so either neighbouring index stays inside the search window.
+    return static_cast<std::size_t>(static_cast<std::int64_t>(clamped + 0.5));
+}
+
 // Segment descriptor with optimal model
 template <typename T>
 struct alignas(64) Segment {  // Cache line aligned
@@ -194,15 +213,8 @@ struct alignas(64) Segment {  // Cache line aligned
             if (end_idx <= start_idx || !std::isfinite(prediction)) {
                 return start_idx;
             }
-            // The bounds themselves do not depend on the key, so they compute in
-            // parallel with the model evaluation. fmin/fmax lower to FMINNM/FMAXNM
-            // (or MINSD/MAXSD), replacing two key-dependent branches that mispredict
-            // whenever a prediction lands on a segment edge.
-            const double lowest = static_cast<double>(start_idx);
-            const double highest = static_cast<double>(end_idx - 1);
             // Rounding avoids a search when float coefficients predict just below an integer.
-            return static_cast<std::size_t>(
-                std::round(std::fmin(std::fmax(prediction, lowest), highest)));
+            return round_within(prediction, start_idx, end_idx - 1);
         };
 
         switch (model_type) {
@@ -267,6 +279,12 @@ struct BatchLookupState {
     std::size_t left{0};
     std::size_t right{0};
     bool active{false};
+};
+
+// Facts about a finished index that decide how staged batch lookups correct a prediction.
+struct CorrectionPlan {
+    unsigned trips{0};              // Halvings that resolve the widest search window
+    bool probes_mostly_hit{true};   // At least 80% of sampled keys predict exactly
 };
 
 // Fit linear model to segment: index = slope * value + intercept
@@ -887,7 +905,8 @@ public:
           segment_scale_(std::exchange(other.segment_scale_, 0)),
           radix_offsets_(std::move(other.radix_offsets_)),
           has_adjacent_duplicates_(other.has_adjacent_duplicates_),
-          segments_(std::move(other.segments_)) {}
+          segments_(std::move(other.segments_)),
+          correction_(std::exchange(other.correction_, {})) {}
 
     JazzyIndex& operator=(JazzyIndex&& other)
         noexcept(std::is_nothrow_move_assignable_v<T> &&
@@ -908,6 +927,7 @@ public:
         built_ = std::exchange(other.built_, false);
         is_dense_ = std::exchange(other.is_dense_, false);
         segment_scale_ = std::exchange(other.segment_scale_, 0);
+        correction_ = std::exchange(other.correction_, {});
         return *this;
     }
 
@@ -1074,8 +1094,7 @@ public:
         // previous exponential-doubling scheme issued log2(max_error) separate
         // lower_bound calls per lookup; with max_error routinely in the hundreds that
         // was up to eleven branchy passes where one suffices.
-        const std::size_t radius = std::max<std::size_t>(
-            seg->max_error + detail::SEARCH_RADIUS_MARGIN, detail::MIN_SEARCH_RADIUS);
+        const std::size_t radius = search_radius(*seg);
         const std::size_t window_begin = predicted - std::min(predicted - seg->start_idx, radius);
         const std::size_t window_end = std::min(predicted + radius + 1, seg->end_idx);
 
@@ -1144,6 +1163,13 @@ public:
             return;
         }
 
+        if constexpr (supports_radix_routing) {
+            if (!radix_offsets_.empty() && !has_adjacent_duplicates_) {
+                find_batch_in_stages(keys, results);
+                return;
+            }
+        }
+
         std::array<detail::BatchLookupState<T>, N> lanes{};
         for (std::size_t lane = 0; lane < N; ++lane) {
             detail::validate_finite_key(keys[lane], key_extract_);
@@ -1206,9 +1232,7 @@ public:
                 state.segment = nullptr;
                 continue;
             }
-            const std::size_t radius = std::max<std::size_t>(
-                state.segment->max_error + detail::SEARCH_RADIUS_MARGIN,
-                detail::MIN_SEARCH_RADIUS);
+            const std::size_t radius = search_radius(*state.segment);
             const std::size_t first = predicted - std::min(predicted - state.segment->start_idx,
                                                             radius);
             const std::size_t last = std::min(predicted + radius + 1, state.segment->end_idx);
@@ -1478,6 +1502,7 @@ private:
         radix_offsets_.clear();
         has_adjacent_duplicates_ = false;
         is_dense_ = false;
+        correction_ = {};
         if constexpr (supports_radix_routing) {
             if (size_ == 0) return;
             const std::uint64_t min_key = static_cast<std::uint64_t>(min_);
@@ -1503,6 +1528,162 @@ private:
                 while (next_bucket <= segment_bucket) {
                     radix_offsets_[next_bucket++] = static_cast<std::uint32_t>(i);
                 }
+            }
+            if (!has_adjacent_duplicates_) plan_correction();
+        }
+    }
+
+    [[nodiscard]] static std::size_t search_radius(const detail::Segment<T>& seg) noexcept {
+        return std::max<std::size_t>(seg.max_error + detail::SEARCH_RADIUS_MARGIN,
+                                     detail::MIN_SEARCH_RADIUS);
+    }
+
+    // Trips must cover every segment, since lookups rely on them. The hit rate only picks
+    // the faster strategy, so a sample of the keys is enough and keeps the build cheap.
+    void plan_correction() {
+        constexpr std::size_t sample_stride = 17;
+        std::size_t sampled = 0;
+        std::size_t exact = 0;
+        std::size_t widest = 1;
+        std::size_t next_sample = 0;
+        for (const auto& seg : segments_) {
+            widest = std::max(widest, std::min(2 * search_radius(seg) + 1,
+                                               seg.end_idx - seg.start_idx));
+            for (; next_sample < seg.end_idx; next_sample += sample_stride) {
+                exact += static_cast<std::size_t>(
+                    seg.predict(base_[next_sample], key_extract_) == next_sample);
+                ++sampled;
+            }
+        }
+        correction_.trips = static_cast<unsigned>(std::bit_width(widest - 1));
+        correction_.probes_mostly_hit = exact >= sampled - sampled / 5;
+    }
+
+    // The part of a segment that its error bound says holds a predicted key.
+    struct SearchWindow {
+        const T* first;
+        const T* last;
+    };
+
+    [[nodiscard]] SearchWindow search_window(const detail::Segment<T>& seg,
+                                             std::size_t predicted) const noexcept {
+        const std::size_t radius = search_radius(seg);
+        return {base_ + (predicted - std::min(predicted - seg.start_idx, radius)),
+                base_ + std::min(predicted + radius + 1, seg.end_idx)};
+    }
+
+    // One halving of [cursor, cursor + length). A length of one stays put, so every
+    // window can run the trip count of the widest.
+    void halve_window(const T*& cursor, std::size_t& length, const T& key) const {
+        const std::size_t half = length / 2;
+        cursor = comp_(cursor[half], key) ? cursor + half : cursor;
+        length -= half;
+    }
+
+    // lower_bound's answer once a window is down to one element; may be window.last.
+    [[nodiscard]] const T* resolve_window(const T* cursor, const T& key) const {
+        return cursor + static_cast<std::size_t>(comp_(*cursor, key));
+    }
+
+    // Reads the window's last element, never the one past it.
+    [[nodiscard]] bool holds_key(const T* found, const SearchWindow& window,
+                                 const T& key) const {
+        return equal(*(found == window.last ? found - 1 : found), key);
+    }
+
+    // A miss pinned to an edge with more segment beyond it: the model under-reported
+    // its error and the key may lie there.
+    [[nodiscard]] bool may_lie_outside(const T* found, const SearchWindow& window,
+                                       const detail::Segment<T>& seg) const noexcept {
+        return ((found == window.first) & (window.first > base_ + seg.start_idx)) |
+               ((found == window.last) & (window.last < base_ + seg.end_idx));
+    }
+
+    // find_segment for every lane of an index with a directory and unique keys, using
+    // selects rather than branches. Keys must be within [min_, max_].
+    template <std::size_t N>
+    [[nodiscard]] std::array<const detail::Segment<T>*, N> route_lanes(
+        const std::array<T, N>& keys) const {
+        std::array<std::size_t, N> left, width;
+        std::size_t widest = 1;
+        for (std::size_t lane = 0; lane < N; ++lane) {
+            const std::size_t bucket = radix_bucket(
+                static_cast<std::uint64_t>(keys[lane]) - static_cast<std::uint64_t>(min_));
+            left[lane] = radix_offsets_[bucket];
+            const std::size_t right = std::min<std::size_t>(
+                num_segments_, static_cast<std::size_t>(radix_offsets_[bucket + 1]) + 1);
+            width[lane] = right > left[lane] ? right - left[lane] : 1;
+            widest = std::max(widest, width[lane]);
+        }
+        while (widest > 1) {
+            for (std::size_t lane = 0; lane < N; ++lane) {
+                const std::size_t half = width[lane] / 2;
+                const std::size_t middle = left[lane] + half;
+                left[lane] = comp_(segments_[middle].max_val, keys[lane]) ? middle : left[lane];
+                width[lane] -= half;
+            }
+            widest -= widest / 2;
+        }
+        std::array<const detail::Segment<T>*, N> segments;
+        for (std::size_t lane = 0; lane < N; ++lane) {
+            const std::size_t index = left[lane] +
+                static_cast<std::size_t>(comp_(segments_[left[lane]].max_val, keys[lane]));
+            segments[lane] = &segments_[std::min(index, num_segments_ - 1)];
+        }
+        return segments;
+    }
+
+    // find_batch for unique unsigned keys with a routing directory, as stages that do
+    // the same work for every lane, so lanes overlap instead of branching apart.
+    template <std::size_t N>
+    void find_batch_in_stages(const std::array<T, N>& keys,
+                              std::array<const_iterator, N>& results) const {
+        // Out-of-range lanes search for the smallest key and are masked in the results.
+        std::array<T, N> searched;
+        std::array<bool, N> in_range;
+        for (std::size_t lane = 0; lane < N; ++lane) {
+            const T requested = keys[lane];
+            in_range[lane] = (requested >= min_) & (requested <= max_);
+            searched[lane] = in_range[lane] ? requested : min_;
+        }
+
+        const auto segment = route_lanes(searched);
+
+        std::array<std::size_t, N> predicted;
+        bool all_hit = true;
+        for (std::size_t lane = 0; lane < N; ++lane) {
+            predicted[lane] = segment[lane]->predict(searched[lane], key_extract_);
+            all_hit &= equal(base_[predicted[lane]], searched[lane]);
+        }
+        // Worth a branch only when most predictions are exact; otherwise it mispredicts.
+        if (correction_.probes_mostly_hit && all_hit) {
+            for (std::size_t lane = 0; lane < N; ++lane) {
+                results[lane] = in_range[lane] ? base_ + predicted[lane] : end();
+            }
+            return;
+        }
+
+        std::array<SearchWindow, N> window;
+        std::array<const T*, N> cursor;
+        std::array<std::size_t, N> length;
+        for (std::size_t lane = 0; lane < N; ++lane) {
+            window[lane] = search_window(*segment[lane], predicted[lane]);
+            cursor[lane] = window[lane].first;
+            length[lane] = static_cast<std::size_t>(window[lane].last - window[lane].first);
+        }
+        for (unsigned trip = 0; trip < correction_.trips; ++trip) {
+            for (std::size_t lane = 0; lane < N; ++lane) {
+                halve_window(cursor[lane], length[lane], searched[lane]);
+            }
+        }
+
+        for (std::size_t lane = 0; lane < N; ++lane) {
+            const T* found = resolve_window(cursor[lane], searched[lane]);
+            const bool hit = holds_key(found, window[lane], searched[lane]);
+            results[lane] = (hit & in_range[lane]) ? found : end();
+            if (!hit && in_range[lane] && may_lie_outside(found, window[lane], *segment[lane]))
+                [[unlikely]] {
+                results[lane] = find(keys[lane]);
             }
         }
     }
@@ -1532,6 +1713,7 @@ private:
     // Heap-allocated because the final count is data-dependent: NumSegments only sets
     // the starting quantile split; refinement grows it subject to MIN_SPLIT_SIZE.
     std::vector<detail::Segment<T>> segments_{};
+    detail::CorrectionPlan correction_{};
 
 };
 
