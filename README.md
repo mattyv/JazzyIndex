@@ -43,30 +43,33 @@ That's a learned index. Build a lightweight model of your data's distribution, u
 
 ## Performance
 
-For current single-key measurements, see [Measured single-key correction results](docs/BENCHMARKS.md#measured-single-key-correction-results-2026-10-22).
+**Measured on x86 (1 January 2027):** median CPU time per lookup, 256 initial segments.
 
-The following is a historical fixed-query snapshot comparing JazzyIndex with `std::lower_bound` (black X markers):
+| Distribution | `std::lower_bound` 10K | JazzyIndex 10K | Speedup | `std::lower_bound` 1M | JazzyIndex 1M | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| Uniform | 90.6 ns | 20.0 ns | **4.5x** | 178.7 ns | 22.2 ns | **8.1x** |
+| Exponential | 86.7 ns | 19.8 ns | **4.4x** | 168.6 ns | 22.3 ns | **7.6x** |
+| Clustered | 90.5 ns | 45.5 ns | **2.0x** | 179.1 ns | 58.5 ns | **3.1x** |
+| Lognormal | 87.6 ns | 20.8 ns | **4.2x** | 170.8 ns | 23.0 ns | **7.4x** |
+| Zipf | 90.0 ns | 42.3 ns | **2.1x** | 177.5 ns | 46.6 ns | **3.8x** |
+| Mixed | 86.2 ns | 19.7 ns | **4.4x** | 168.7 ns | 22.3 ns | **7.6x** |
+| Quadratic | 90.5 ns | 40.9 ns | **2.2x** | 178.3 ns | 48.9 ns | **3.6x** |
+| ExtremePoly | 90.6 ns | 40.4 ns | **2.2x** | 178.3 ns | 50.8 ns | **3.5x** |
+| InversePoly | 90.4 ns | 44.7 ns | **2.0x** | 178.3 ns | 57.3 ns | **3.1x** |
+
+*Intel Core i7-13700 fixed at 3.0 GHz, GCC 14.4, `-O3`, pinned to one core. Unique `uint64_t` keys, 262,144 random queries with 90% hits, three passes of seven repetitions. A higher clock would give lower times.*
+
+Binary search is not the only alternative. On this machine at 1M keys, the best tested RadixSpline setting was 3-8% faster than JazzyIndex on five distributions, two were ties, and JazzyIndex won Quadratic and ExtremePoly. `std::unordered_set` was faster at plain membership tests on six of nine distributions at 1M, and all nine at 10K. See the [full x86 results](docs/BENCHMARKS.md#measured-x86-results-2027-01-01).
+
+The plots below sweep segment counts at 100 to 10,000 elements on the same machine (black X markers are `std::lower_bound`):
 
 ![JazzyIndex vs std::lower_bound Benchmark Results](docs/images/benchmarks/jazzy_benchmarks_medium.png)
 
-*These plots predate the current correctness release and randomized query cases. They show potential, not a current release guarantee; reproduce them on the target workload and hardware before relying on the result. See [BENCHMARKS.md](docs/BENCHMARKS.md) for the method.*
+*Read these plots with care: they repeat one key, or cycle through 1,024 queries, so the CPU's branch predictor learns the answers. That flatters binary search most. The table above uses a longer query stream and is the better guide.*
 
-**Archived Apple M2 snapshot:**
+**Uniform data:** contiguous unique integers, as in the plot, return an exact offset without a search. The table's uniform keys have gaps, so they use arithmetic segment selection and a checked prediction.
 
-| Distribution | `std::lower_bound` | JazzyIndex (S=256) | **Speedup** |
-|--------------|-------------------:|-------------------:|------------:|
-| Uniform      | 17.4 ns | 3.2 ns | **5.4x** |
-| Lognormal    | 17.4 ns | 3.2 ns | **5.4x** |
-| Exponential  | 17.4 ns | 3.2 ns | **5.4x** |
-| Clustered    | 17.3 ns | 3.5 ns | **4.9x** |
-| Mixed        | 17.3 ns | 3.2 ns | **5.4x** |
-| Zipf         | 18.6 ns | 3.2 ns | **5.8x** |
-
-*All measurements on 10,000 elements (Apple M2, Release build with -O3 -march=native)*
-
-**Uniform data (bottom left):** The historical run shows the benefit of arithmetic segment selection and accurate position prediction. The implementation still verifies predictions and can fall back to a wider search, so the plot must not be read as a universal O(1) complexity guarantee.
-
-**Skewed distributions (everywhere else):** The archived fixed-key cases also benefited from quantile segmentation and adaptive models. Real hit/miss ratios, duplicate runs, cache state, compiler settings, and concurrent system load can materially change the result.
+**Small arrays:** at 100 elements, `std::lower_bound` was faster on eight of nine distributions with mixed queries.
 
 The useful conclusion is narrower: learned position prediction can reduce search work when the indexed distribution is stable. Benchmark the actual workload before choosing it over `std::lower_bound`.
 
@@ -313,7 +316,9 @@ The template parameters are:
 - `KeyExtractor`: Numeric key projection (default identity)
 
 `find_batch` accepts matching `std::array` inputs and outputs. It is intended for
-independent lookups; each result is either a matching element or `end()`.
+independent lookups; each result is either a matching element or `end()`. Measure it before
+use: it helped on most distributions on an Apple M2, but was 10-35% slower per query than `find`
+on eight of nine distributions at 1M keys on an Intel i7-13700.
 
 ### Data lifetime and thread safety
 
@@ -468,7 +473,7 @@ Benchmarks are organized by:
 - **Query pattern**: FoundMiddle, FoundEnd, NotFound
 - **Mixed randomized query pattern**: deterministic 90% hits plus interior/out-of-range misses
 
-Published plots are historical, machine-specific measurements. Re-run the suite on an otherwise idle target machine before using the numbers for capacity planning or release claims.
+Published plots and tables are machine-specific measurements. Re-run the suite on an otherwise idle target machine before using the numbers for capacity planning or release claims.
 
 ### Plotting Benchmarks
 

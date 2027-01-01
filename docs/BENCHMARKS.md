@@ -4,6 +4,7 @@ Performance analysis of JazzyIndex, `std::lower_bound`, PGM-index, and
 RadixSpline across multiple data distributions and index configurations.
 
 ## Table of Contents
+- [Measured x86 results](#measured-x86-results-2027-01-01)
 - [Measured scalar inlining results](#measured-scalar-inlining-results-2026-10-22)
 - [Measured single-key correction results](#measured-single-key-correction-results-2026-10-22)
 - [Overview](#overview)
@@ -25,10 +26,10 @@ JazzyIndex is benchmarked against `std::lower_bound` (binary search) across 9 di
 - **Distribution sensitivity:** Which data patterns benefit most
 - **Query scenarios:** Found (middle/end) vs. Not Found cases
 
-All benchmarks use Google Benchmark on sorted `uint64_t` arrays. The historical
+All benchmarks use Google Benchmark on sorted `uint64_t` arrays. The
 plots cover 100 to 10,000 elements; the competitive suite extends to one million.
 
-The committed plots are historical, hardware-specific results and were not regenerated for the current correctness release. Re-run the suite on an otherwise idle target machine before using these figures for capacity planning or release claims.
+The committed plots and the [x86 results](#measured-x86-results-2027-01-01) come from an Intel i7-13700 on 1 January 2027. The dated 2026 sections come from an Apple M2. All are hardware-specific: re-run the suite on an otherwise idle target machine before using them for capacity planning or release claims.
 
 ### Competitive container suite
 
@@ -86,6 +87,80 @@ The unique-key transform can also interact poorly with integer hashing: on the
 tested libc++ implementation, the one-million-key Zipf fixture causes heavy
 bucket collisions. Its hash-table result should not be generalized to other
 key encodings or hash functions.
+
+## Measured x86 results (2027-01-01)
+
+Commit `17fa472` on an Intel Core i7-13700 running Rocky Linux 10: eight P-cores
+fixed at 3.0 GHz, E-cores and Hyperthreading off, CPU mitigations off, 4 KiB pages.
+Built with GCC 14.4.1, `-O3 -DNDEBUG`. The benchmark was pinned to one tickless core
+on an otherwise idle machine. The fixed clock is well below this chip's turbo speed,
+so compare ratios, not nanoseconds, with the M2 sections below.
+
+Each case ran three separate passes of seven randomly interleaved repetitions of at
+least 0.1 seconds, with 262,144 queries at a 90% target hit rate. Tables give the
+median CPU nanoseconds per query over all 21 samples. PGM, RadixSpline and its batch
+column each show their fastest tested configuration. Keys are uniquely encoded.
+
+One million keys:
+
+| Distribution | Jazzy scalar | Jazzy Batch4 / query | Best PGM | Best RadixSpline | Best RadixSpline Batch4 / query | Binary search | Hash set | Tree set |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Uniform | 22.18 | 22.38 | 51.17 | 21.51 (R12/E16) | 15.47 | 178.68 | 13.55 | 419.83 |
+| Exponential | 22.26 | 30.00 | 75.91 | 20.89 (R12/E16) | 15.77 | 168.60 | 30.92 | 400.94 |
+| Clustered | 58.53 | 72.75 | 99.09 | 58.43 (R18/E16) | 46.71 | 179.08 | 39.13 | 421.03 |
+| Lognormal | 23.01 | 30.84 | 79.12 | 21.59 (R12/E16) | 17.97 | 170.84 | 31.40 | 421.93 |
+| Zipf | 46.61 | 57.06 | 96.86 | 43.25 (R18/E16) | 38.63 | 177.46 | 30.16 | 413.58 |
+| Mixed | 22.29 | 29.28 | 73.34 | 20.80 (R12/E16) | 15.81 | 168.74 | 29.27 | 398.27 |
+| Quadratic | 48.89 | 53.99 | 100.78 | 69.04 (R18/E16) | 51.10 | 178.32 | 26.94 | 436.36 |
+| ExtremePoly | 50.84 | 62.41 | 99.81 | 60.14 (R18/E16) | 49.03 | 178.31 | 29.45 | 423.96 |
+| InversePoly | 57.29 | 64.13 | 99.37 | 57.04 (R18/E16) | 45.62 | 178.32 | 31.56 | 448.71 |
+
+Ten thousand keys:
+
+| Distribution | Jazzy scalar | Jazzy Batch4 / query | Best PGM | Best RadixSpline | Best RadixSpline Batch4 / query | Binary search | Hash set | Tree set |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Uniform | 19.96 | 20.08 | 43.32 | 17.47 (R12/E16) | 12.77 | 90.62 | 6.54 | 112.15 |
+| Exponential | 19.81 | 29.08 | 62.63 | 18.07 (R12/E16) | 14.15 | 86.65 | 18.91 | 105.23 |
+| Clustered | 45.54 | 60.55 | 65.41 | 48.21 (R18/E16) | 38.41 | 90.54 | 15.67 | 109.14 |
+| Lognormal | 20.80 | 30.24 | 65.63 | 19.07 (R12/E16) | 15.17 | 87.64 | 19.93 | 107.55 |
+| Zipf | 42.30 | 56.23 | 80.00 | 37.36 (R18/E16) | 30.19 | 90.02 | 16.98 | 110.13 |
+| Mixed | 19.74 | 28.80 | 60.56 | 17.89 (R12/E16) | 13.50 | 86.24 | 17.29 | 105.13 |
+| Quadratic | 40.89 | 52.61 | 66.22 | 54.94 (R18/E16) | 40.76 | 90.52 | 16.51 | 110.92 |
+| ExtremePoly | 40.42 | 49.13 | 77.96 | 47.49 (R12/E16) | 36.60 | 90.59 | 16.63 | 111.14 |
+| InversePoly | 44.69 | 53.06 | 77.59 | 45.34 (R12/E16) | 34.06 | 90.36 | 19.28 | 111.57 |
+
+What this shows at one million keys:
+
+- **Binary search:** JazzyIndex is 3.1-8.1 times faster (2.0-4.5 times at 10K).
+- **PGM:** JazzyIndex is faster on all nine distributions, at both sizes.
+- **RadixSpline, scalar:** JazzyIndex wins Quadratic and ExtremePoly. Clustered and
+  InversePoly are ties, with overlapping samples. RadixSpline wins the other five by 3-8%.
+- **Hash set:** faster than JazzyIndex on six of nine distributions, and on all nine at
+  10K. It answers membership only, and retains 24.5 MB against 8.0-9.1 MB. This is libstdc++;
+  the M2 results used libc++, where the hash set lost every comparison.
+- **`find_batch`:** slower per query than `find` on every distribution except Uniform,
+  which is level. The penalty is 10-35% at 1M. On the M2, batching usually helped.
+  RadixSpline's Batch4 was faster than JazzyIndex scalar on eight of nine.
+
+The largest coefficient of variation was 10% overall, from hash-set cases at 10K.
+
+### Compiler target
+
+Rocky's GCC targets x86-64-v3 by default, which includes FMA. Many other toolchains
+target baseline x86-64, where each `std::fma` in the lookup becomes a library call.
+Rebuilding the 1M comparison for baseline x86-64 made JazzyIndex 0.3-3.0% slower.
+RadixSpline slowed by a similar amount on the harder distributions, so the library
+calls are not shown to be the cause. `-march=native` made no consistent difference.
+
+### Range functions
+
+`equal_range`, `find_lower_bound` and `find_upper_bound` took about the same time as
+their standard-library counterparts, as expected, since they call them. Median ratios
+were 1.01-1.03; individual fixed-key cases ranged from 0.68 to 1.38.
+
+Raw samples for every pass are in the
+[x86 result artifact](benchmark-summary-2027-01-01-x86.json). All 266 tests passed on
+this machine before timing.
 
 ## Measured scalar inlining results (2026-10-22)
 
@@ -154,7 +229,7 @@ UBSan, and float-cast-overflow instrumentation. The selected header SHA-256 is
 `e869605319269048f73cb3257e5e461f37678bff6013cfc931762de1a59c75a0`.
 Raw timing samples, memory checks, source hashes, and profile summaries are
 retained in [the inlining result artifact](benchmark-summary-2026-10-22-inlining.json).
-x86 measurements remain outstanding.
+x86 measurements followed on [1 January 2027](#measured-x86-results-2027-01-01).
 
 ## Measured single-key correction results (2026-10-22)
 
@@ -522,20 +597,17 @@ For clarity, performance plots are split into three groups:
 **Characteristics:**
 - **Sweet spot** for most workloads
 - Good balance of accuracy vs. overhead
-- Consistently beats `std::lower_bound` (black X line)
+- Beats `std::lower_bound` (black X line) on mixed queries at 10K elements, but not at 100
 - Quadratic models provide measurable benefits
 
 **Key Observations:**
 - **Segments 64-128** are often a useful low-overhead range; the API default remains 256
-- All JazzyIndex configurations beat binary search on most distributions
+- With one repeated key, binary search is often faster: its branches are perfectly predicted
 - NotFound queries (dash-dot lines) often perform best due to early termination
 - Uniform distribution shows minimal difference between segment counts (already optimal)
 
-**Performance Wins:**
-- **Exponential:** 2-3x faster than `std::lower_bound`
-- **Zipf:** 2-4x faster
-- **Quadratic/Poly:** 1.5-2x faster (quadratic models shine here)
-- **Uniform:** Comparable (both are already near-optimal)
+For speedups over binary search, use the [x86 tables](#measured-x86-results-2027-01-01). These
+plots cycle through at most 1,024 queries, which understates the cost of binary search.
 
 ---
 
@@ -570,7 +642,7 @@ For clarity, performance plots are split into three groups:
 
 ### Exponential Distribution
 - **Excellent Fit**
-- JazzyIndex **2-3x faster** than binary search
+- Faster than binary search by 4.4x at 10K and 7.6x at 1M (x86)
 - Quadratic models selected for steep initial curve
 - Performance improves with segment count
 
@@ -582,7 +654,7 @@ For clarity, performance plots are split into three groups:
 - **Moderate Challenge**
 - 5 distinct value clusters create discontinuities
 - Linear models within clusters, larger errors at boundaries
-- Still beats `std::lower_bound` by ~30-50%
+- Faster than binary search by 2.0x at 10K and 3.1x at 1M (x86)
 
 **Recommendation:** Segments 128-256 to handle cluster boundaries
 
@@ -591,7 +663,7 @@ For clarity, performance plots are split into three groups:
 ### Lognormal Distribution
 - **Realistic Workload**
 - Common in real-world systems (file sizes, response times)
-- JazzyIndex **1.5-2x faster**
+- Faster than binary search by 4.2x at 10K and 7.4x at 1M (x86)
 - Quadratic models help with right tail
 
 **Recommendation:** Segments 64-128
@@ -602,7 +674,7 @@ For clarity, performance plots are split into three groups:
 - **Heavy-Tailed Challenge**
 - Power-law distribution (α=1.2) common in web traffic
 - Steep initial curve, long tail
-- JazzyIndex **2-4x faster** due to quadratic model selection
+- Faster than binary search by 2.1x at 10K and 3.8x at 1M (x86)
 
 **Recommendation:** Segments 128-256 for optimal performance
 
@@ -612,7 +684,7 @@ For clarity, performance plots are split into three groups:
 - **Complex Hybrid**
 - Combines exponential decay + clustered regions
 - Tests adaptability of model selection
-- JazzyIndex **2x faster** on average
+- Faster than binary search by 4.4x at 10K and 7.6x at 1M (x86)
 
 **Recommendation:** Segments 128-256
 
@@ -622,7 +694,7 @@ For clarity, performance plots are split into three groups:
 - **Designed for Quadratic Models**
 - Smooth sigmoid curve using `tanh`
 - Nearly 100% quadratic model selection at low segment counts
-- JazzyIndex **1.5-2x faster**
+- Faster than binary search by 2.2x at 10K and 3.6x at 1M (x86)
 
 **Recommendation:** Segments 64-128 (higher counts force more linear models)
 
@@ -789,7 +861,7 @@ This script:
 
 ## Key Takeaways
 
-1. The historical fixed-query runs show that JazzyIndex can outperform `std::lower_bound`; they are not a universal guarantee.
+1. JazzyIndex beat `std::lower_bound` on all nine distributions at 10K and 1M keys on x86, but not at 100 elements. RadixSpline and hash sets are often as fast or faster.
 2. Segment count is workload-dependent and should be selected with representative measurements.
 3. Curved distributions can benefit from quadratic models.
 4. Randomized hit/miss queries should accompany fixed-position cases in new reports.
